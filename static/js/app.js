@@ -5,13 +5,23 @@ createApp({
         return {
             selectedFiles: [],
             mode: 1,
+            threads: 3,          // выбранное количество потоков (пока UI)
             isProcessing: false,
-            progress: 0,
-            progressMessage: '',
-            result: null,
-            error: null,
-            progressInterval: null
+            tasks: [],           // { task_id, filename, state, progress, result, error }
+            pollingInterval: null
         }
+    },
+    computed: {
+        allDone() {
+            return this.tasks.length > 0 && this.tasks.every(t => t.state === 'SUCCESS' || t.state === 'FAILURE');
+        }
+    },
+    mounted() {
+        // очистка при уходе со страницы
+        window.addEventListener('beforeunload', this.stopPolling);
+    },
+    beforeUnmount() {
+        this.stopPolling();
     },
     methods: {
         triggerUpload() {
@@ -30,8 +40,7 @@ createApp({
                 Toastify({ text: '⚠️ Пропущены файлы неверного формата', duration: 3000, gravity: 'bottom', position: 'right' }).showToast();
             }
             this.selectedFiles = [...this.selectedFiles, ...validFiles];
-            this.result = null;
-            this.error = null;
+            this.tasks = [];
             e.target.value = '';
         },
         handleDrop(e) {
@@ -44,86 +53,55 @@ createApp({
                 Toastify({ text: '⚠️ Пропущены файлы неверного формата', duration: 3000, gravity: 'bottom', position: 'right' }).showToast();
             }
             this.selectedFiles = [...this.selectedFiles, ...validFiles];
-            this.result = null;
-            this.error = null;
+            this.tasks = [];
         },
         removeFile(idx) {
             this.selectedFiles.splice(idx, 1);
-            this.result = null;
-            this.error = null;
+            this.tasks = [];
         },
         resetAll() {
             this.selectedFiles = [];
-            this.result = null;
-            this.error = null;
-            this.progress = 0;
-            this.progressMessage = '';
+            this.tasks = [];
+            this.isProcessing = false;
+            this.stopPolling();
             document.getElementById('fileInput').value = '';
-            if (this.progressInterval) {
-                clearInterval(this.progressInterval);
-                this.progressInterval = null;
+        },
+        startPolling() {
+            this.stopPolling();
+            this.pollingInterval = setInterval(() => {
+                this.pollTasks();
+            }, 500);
+        },
+        stopPolling() {
+            if (this.pollingInterval) {
+                clearInterval(this.pollingInterval);
+                this.pollingInterval = null;
             }
         },
-        downloadZip() {
-            if (this.result && this.result.zip_url) {
-                window.location.href = this.result.zip_url;
+        async pollTasks() {
+            const activeTasks = this.tasks.filter(t => t.state !== 'SUCCESS' && t.state !== 'FAILURE');
+            if (activeTasks.length === 0) {
+                this.stopPolling();
+                return;
             }
-        },
-        startProgressSimulation() {
-            this.progress = 0;
-            const steps = [
-                { pct: 15, msg: 'Парсинг чек-листа...' },
-                { pct: 35, msg: 'Загрузка инструкций из БД...' },
-                { pct: 55, msg: 'Группировка объектов...' },
-                { pct: 75, msg: 'Заполнение таблицы Word...' },
-                { pct: 90, msg: 'Сохранение документа...' },
-            ];
-
-            let stepIndex = 0;
-            this.progressMessage = steps[0].msg;
-
-            this.progressInterval = setInterval(() => {
-                if (stepIndex < steps.length) {
-                    const targetPct = steps[stepIndex].pct;
-                    const targetMsg = steps[stepIndex].msg;
-
-                    // Плавно увеличиваем прогресс
-                    const inc = (targetPct - this.progress) / 10;
-                    const smoothInterval = setInterval(() => {
-                        if (this.progress < targetPct) {
-                            this.progress = Math.min(this.progress + inc, targetPct);
-                        } else {
-                            clearInterval(smoothInterval);
-                        }
-                    }, 100);
-
-                    this.progressMessage = targetMsg;
-                    stepIndex++;
+            for (let task of activeTasks) {
+                try {
+                    const res = await fetch(`/api/task/${task.task_id}`);
+                    const data = await res.json();
+                    task.state = data.state;
+                    task.progress = data.progress || 0;
+                    task.result = data.result;
+                    task.error = data.error;
+                } catch (e) {
+                    // игнорируем ошибки опроса
                 }
-            }, 800);
-        },
-        stopProgressSimulation(success = true) {
-            if (this.progressInterval) {
-                clearInterval(this.progressInterval);
-                this.progressInterval = null;
-            }
-
-            if (success) {
-                this.progress = 100;
-                this.progressMessage = '✅ Генерация завершена!';
-            } else {
-                this.progressMessage = '❌ Ошибка генерации';
             }
         },
         async processFiles() {
             if (this.selectedFiles.length === 0) return;
 
             this.isProcessing = true;
-            this.result = null;
-            this.error = null;
-
-            // Запускаем симуляцию прогресса
-            this.startProgressSimulation();
+            this.tasks = [];
 
             const formData = new FormData();
             if (this.selectedFiles.length === 1) {
@@ -136,36 +114,42 @@ createApp({
                 formData.append('multi', 'true');
             }
             formData.append('mode', this.mode);
+            formData.append('threads', this.threads);   // пока не используется сервером
 
             try {
                 const response = await fetch('/api/generate', { method: 'POST', body: formData });
                 const data = await response.json();
 
-                // Останавливаем симуляцию прогресса
-                this.stopProgressSimulation(data.success);
-
                 if (data.success) {
-                    this.result = data;
-                    const msg = data.total_files > 1
-                        ? `✅ Обработано файлов: ${data.total_files}, объектов: ${data.total_objects}`
-                        : `✅ Техкарта сгенерирована (${data.total_objects} объектов)`;
-                    Toastify({ text: msg, duration: 3000, gravity: 'bottom', position: 'right', style: { background: '#00A650' } }).showToast();
+                    this.tasks = data.tasks.map(t => ({
+                        task_id: t.task_id,
+                        filename: t.filename,
+                        state: 'PENDING',
+                        progress: 0,
+                        result: null,
+                        error: null
+                    }));
+                    this.startPolling();
+                    Toastify({ text: `✅ Задачи отправлены (${this.tasks.length})`, duration: 3000, gravity: 'bottom', position: 'right', style: { background: '#00A650' } }).showToast();
                 } else {
-                    this.error = data.error || 'Ошибка при обработке файла';
-                    Toastify({ text: '❌ ' + this.error, duration: 5000, gravity: 'bottom', position: 'right', style: { background: '#DC2626' } }).showToast();
+                    Toastify({ text: '❌ ' + (data.error || 'Ошибка'), duration: 5000, gravity: 'bottom', position: 'right', style: { background: '#DC2626' } }).showToast();
+                    this.isProcessing = false;
                 }
             } catch (e) {
-                this.stopProgressSimulation(false);
-                this.error = 'Ошибка соединения с сервером';
-                Toastify({ text: '❌ ' + this.error, duration: 5000, gravity: 'bottom', position: 'right', style: { background: '#DC2626' } }).showToast();
-            } finally {
+                Toastify({ text: '❌ Ошибка соединения с сервером', duration: 5000, gravity: 'bottom', position: 'right', style: { background: '#DC2626' } }).showToast();
                 this.isProcessing = false;
             }
-        }
-    },
-    beforeUnmount() {
-        if (this.progressInterval) {
-            clearInterval(this.progressInterval);
+        },
+        downloadZip() {
+            // если есть готовые файлы, можно создать ZIP на лету, но пока просто соберём ссылки
+            const readyTasks = this.tasks.filter(t => t.state === 'SUCCESS' && t.result && t.result.download_url);
+            if (readyTasks.length > 1) {
+                // запросим у сервера создание ZIP для этих файлов (нужен endpoint, пока просто скачаем первый)
+                window.location.href = readyTasks[0].result.download_url;
+            }
+        },
+        getProgressStyle(task) {
+            return { width: task.progress + '%' };
         }
     }
 }).mount('#app');

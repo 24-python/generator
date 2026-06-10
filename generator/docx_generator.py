@@ -13,6 +13,7 @@ from db.database import SessionLocal
 from collections import defaultdict
 import re
 import copy
+import time
 
 
 class TechCardGenerator:
@@ -40,7 +41,6 @@ class TechCardGenerator:
 
     def __init__(self, template_path: str = None):
         self.template_path = Path(template_path) if template_path else self.DEFAULT_TEMPLATE
-        # Кэши конфигурации, загружаемые из БД
         self._config_loaded = False
 
     def _load_config(self, session):
@@ -48,11 +48,9 @@ class TechCardGenerator:
         if self._config_loaded:
             return
 
-        # 1. Порядок методов очистки
         methods = session.query(CleaningMethodOrder).order_by(CleaningMethodOrder.sort_order).all()
         self.cleaning_method_order = {m.method_name: m.sort_order for m in methods}
 
-        # 2. Свойства объектов
         props = session.query(ObjectProperty).join(DBObject).all()
         self.split_objects = set()
         self.multi_method_objects = set()
@@ -76,9 +74,8 @@ class TechCardGenerator:
             elif prop.special_product_type == 'thermal':
                 self.thermal_objects.add(name)
 
-        # 3. Группы объектов
         groups = session.query(ObjectGroup).all()
-        self.group_headers = {}  # frozenset -> header
+        self.group_headers = {}
         temp_groups = defaultdict(set)
         for g in groups:
             if g.object:
@@ -89,12 +86,10 @@ class TechCardGenerator:
         self._config_loaded = True
 
     def _load_product_colors(self, session) -> dict:
-        """Загружает цвета средств из таблицы products."""
         products = session.query(Product).all()
         return {p.name: p.color for p in products if p.color}
 
     def _clean_text(self, val: str) -> str:
-        """Очищает строку от лишних пробелов и переводов строк (но не XML-элементов)."""
         if not val:
             return ""
         return val.strip().replace('\n', ' ').replace('\r', ' ')
@@ -122,7 +117,6 @@ class TechCardGenerator:
             start_cell.merge(row.cells[col])
 
     def _remove_extra_paragraphs_in_cell(self, cell):
-        """Удаляет все пустые параграфы в ячейке, оставляя только один."""
         tc = cell._tc
         paragraphs = tc.findall(qn('w:p'))
         if not paragraphs:
@@ -188,7 +182,6 @@ class TechCardGenerator:
         return {cat.name: cat.sort_order for cat in categories}
 
     def _get_room_category_id(self, session, room_category_name: str) -> int:
-        """Ищет категорию помещения по точному совпадению (в БД все в нижнем регистре)."""
         if not room_category_name:
             return None
         rc = session.query(RoomCategory).filter(RoomCategory.name == room_category_name).first()
@@ -271,9 +264,6 @@ class TechCardGenerator:
         return selected
 
     def _select_all_instructions_for_room(self, all_instructions: list, room_category_id: int) -> list:
-        """Выбирает все подходящие инструкции (может быть несколько на один метод).
-        Порядок вывода: чередование методов согласно CLEANING_METHOD_ORDER.
-        """
         if not all_instructions:
             return []
         by_method = defaultdict(list)
@@ -284,14 +274,12 @@ class TechCardGenerator:
         selected = []
         for method, instrs in by_method.items():
             best_maints = []
-            # Проверяем специфичные для помещения
             for maint_level in ["основная", "поддерживающая", "генеральная"]:
                 specific = [i for i in instrs if (i.maintenance_type or "").lower() == maint_level and i.room_category_id == room_category_id]
                 if specific:
                     best_maints.extend(specific)
                     break
             if not best_maints:
-                # Если нет специфичных, проверяем общие
                 for maint_level in ["основная", "поддерживающая", "генеральная"]:
                     common = [i for i in instrs if (i.maintenance_type or "").lower() == maint_level and i.room_category_id is None]
                     if common:
@@ -299,18 +287,15 @@ class TechCardGenerator:
                         break
             selected.extend(best_maints)
 
-        # Чередование методов: группируем инструкции по методам
         method_groups = defaultdict(list)
         for instr in selected:
             method = instr.cleaning_method or ""
             method_groups[method].append(instr)
 
-        # Определяем порядок методов согласно CLEANING_METHOD_ORDER
         order_func = lambda m: self.cleaning_method_order.get(m.lower().strip(), 99)
         ordered_methods = sorted(method_groups.keys(), key=order_func)
 
         result = []
-        # Пока есть непустые списки, берём по одной инструкции из каждого метода
         while True:
             added = False
             for method in ordered_methods:
@@ -323,7 +308,6 @@ class TechCardGenerator:
         return result
 
     def _select_split_instructions(self, all_instructions: list, room_category_id: int) -> dict:
-        """Для split-объектов: группирует инструкции по surface_type с логикой уровня обслуживания."""
         result = {}
         surface_types = ["внешняя", "внутренняя", "очистка от мин. отложений"]
         for sf in surface_types:
@@ -336,7 +320,6 @@ class TechCardGenerator:
         return result
 
     def _clone_row_formatting(self, table, source_row_idx: int, target_row_idx: int):
-        """Клонирует форматирование строки (шрифт, размер, границы, жирность для колонок 4 и 9)"""
         source_row = table.rows[source_row_idx]
         target_row = table.rows[target_row_idx]
         for col_idx, source_cell in enumerate(source_row.cells):
@@ -369,7 +352,6 @@ class TechCardGenerator:
                         r_pr = OxmlElement('w:rPr')
                         new_run.insert(0, r_pr)
 
-                    # Сохраняем жирность из исходного run'а
                     source_r_pr = source_run._r.find(qn('w:rPr'))
                     if source_r_pr is not None:
                         source_b = source_r_pr.find(qn('w:b'))
@@ -378,13 +360,11 @@ class TechCardGenerator:
                             if existing_b is None:
                                 r_pr.append(copy.deepcopy(source_b))
 
-                    # Принудительно добавляем bold для колонки 4 (индекс 3)
                     if col_idx == 3:
                         existing_b = r_pr.find(qn('w:b'))
                         if existing_b is None:
                             b = OxmlElement('w:b')
                             r_pr.append(b)
-                    # Принудительно добавляем bold для колонки 9 (индекс 8)
                     if col_idx == 8:
                         existing_b = r_pr.find(qn('w:b'))
                         if existing_b is None:
@@ -415,7 +395,6 @@ class TechCardGenerator:
                     target_para._p.append(new_run)
 
     def _set_cell_text(self, cell, text: str, bold: bool = False):
-        """Устанавливает текст в ячейку. Если bold=True, делает шрифт жирным."""
         text = self._clean_text(text)
         if not cell.paragraphs:
             cell.add_paragraph()
@@ -456,16 +435,13 @@ class TechCardGenerator:
             break
 
     def _set_product_cell(self, cell, text: str, bold: bool = False):
-        """Устанавливает текст в ячейку, обрабатывая надстрочный знак ®."""
         text = self._clean_text(text)
         if not cell.paragraphs:
             cell.add_paragraph()
         para = cell.paragraphs[0]
-        # Очищаем параграф перед вставкой новых runs
         for r in para.runs:
             para._p.remove(r._r)
 
-        # Разбиваем по символу ®
         parts = text.split('®')
         for i, part in enumerate(parts):
             if part:
@@ -475,7 +451,6 @@ class TechCardGenerator:
                 if bold:
                     run.bold = True
             if i < len(parts) - 1:
-                # Вставляем надстрочный ®
                 run_reg = para.add_run('®')
                 run_reg.font.name = 'Arial'
                 run_reg.font.size = Pt(7)
@@ -484,20 +459,17 @@ class TechCardGenerator:
                 run_reg.font.superscript = True
 
     def _clear_cell_text(self, cell):
-        """Очищает текст в ячейке"""
         for para in cell.paragraphs:
             for run in para.runs:
                 for t in run._r.findall(qn('w:t')):
                     t.text = ''
 
     def _is_valid_product_name(self, name: str) -> bool:
-        """Проверяет, похоже ли значение на название средства (не концентрация/метод/заглушка)."""
         if not name:
             return False
         name_lower = name.lower().strip()
         if name_lower in ('выберите элемент.', 'не выбрано', 'выберите элемент', ''):
             return False
-        # Паттерны, указывающие на концентрацию или метод
         patterns = [
             r'%', r'дозирующая система', r'ручной', r'система', r'протирание',
             r'щётка', r'ветошь', r'губка', r'погружение', r'замачивание',
@@ -511,11 +483,10 @@ class TechCardGenerator:
         return True
 
     def generate(self, checklist_data: ChecklistData, output_path: str, mode: int = 1,
-                 enterprise_products_path: str = None) -> str:
+                 enterprise_products_path: str = None, progress_callback=None) -> str:
         doc = Document(self.template_path)
         main_table = doc.tables[1]
 
-        # Заполняем помещение
         room_cell = main_table.cell(1, 0)
         if "Помещение:" in room_cell.text:
             room_cell.text = f"Помещение: {checklist_data.room_name or '___________'}"
@@ -525,13 +496,14 @@ class TechCardGenerator:
                     run.font.size = Pt(9)
                     run.font.bold = True
 
-        # === ОБРАБОТКА 4-Й СТРОКИ (предупреждение об удалении сырья) ===
         warning_row = main_table.rows[3]
         if checklist_data.room_category not in ["производственное", "складское"]:
             self._clear_cell_text(warning_row.cells[0])
 
         session = SessionLocal()
-        # Загрузка конфигурации из БД
+        if progress_callback:
+            progress_callback(5)
+
         self._load_config(session)
 
         category_priority = self._get_category_priority(session)
@@ -540,11 +512,9 @@ class TechCardGenerator:
         room_category_id = None
         if hasattr(checklist_data, 'room_category') and checklist_data.room_category:
             room_category_id = self._get_room_category_id(session, checklist_data.room_category)
-            if room_category_id:
-                print(f"🔍 Категория помещения: {checklist_data.room_category} (id={room_category_id})")
 
-        if enterprise_products_path and Path(enterprise_products_path).exists():
-            print(f"📦 Парсинг средств предприятия: {Path(enterprise_products_path).name}")
+        if progress_callback:
+            progress_callback(15)
 
         checked_items = checklist_data.get_checked_items()
         all_names = [item.name for item in checked_items]
@@ -635,6 +605,8 @@ class TechCardGenerator:
                 unmatched_objects.append(item.name)
 
         session.close()
+        if progress_callback:
+            progress_callback(50)
 
         rows_data = []
         merge_info_object = []
@@ -798,7 +770,6 @@ class TechCardGenerator:
             for name in sorted(unmatched_objects):
                 rows_data.append(('object', name, None, None))
 
-        # === ОЧИСТКА ТАБЛИЦЫ ===
         start_row = 8
         tbl = main_table._tbl
         ns = {'w': 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'}
@@ -807,7 +778,6 @@ class TechCardGenerator:
             tbl.remove(tr_elements[-1])
             tr_elements = tbl.findall('.//w:tr', namespaces=ns)
 
-        # === ДОБАВЛЕНИЕ СТРОК С КЛОНИРОВАНИЕМ ===
         for _ in range(len(rows_data)):
             main_table.add_row()
             self._clone_row_formatting(main_table, start_row, len(main_table.rows) - 1)
@@ -815,7 +785,9 @@ class TechCardGenerator:
         row_to_remove = main_table.rows[start_row]
         tbl.remove(row_to_remove._tr)
 
-        # === ЗАПОЛНЕНИЕ С НОВОЙ ЛОГИКОЙ ПОДСТАНОВКИ ===
+        if progress_callback:
+            progress_callback(75)
+
         current_row = start_row
         for row_info in rows_data:
             row = main_table.rows[current_row]
@@ -855,7 +827,6 @@ class TechCardGenerator:
                     cleaning_method = self._clean_text(instr.cleaning_method or "")
                     cleaning_technique = self._clean_text(instr.cleaning_technique or "")
 
-                    # ---------- ЛОГИКА ОПРЕДЕЛЕНИЯ product_name, concentration, extra_method ----------
                     db_product = self._clean_text(instr.product_name or "")
                     db_concentration = self._clean_text(instr.concentration or "")
                     db_method = self._clean_text(instr.application_method or "")
@@ -913,7 +884,6 @@ class TechCardGenerator:
 
                     self._set_cell_text(row.cells[4], cleaning_technique)
 
-                    # Колонка 6: концентрация + метод разведения (с переносом строки)
                     para = row.cells[5].paragraphs[0]
                     for r in para.runs:
                         para._p.remove(r._r)
@@ -957,7 +927,9 @@ class TechCardGenerator:
 
             current_row += 1
 
-        # === ВЕРТИКАЛЬНОЕ ОБЪЕДИНЕНИЕ ===
+        if progress_callback:
+            progress_callback(90)
+
         for group_start, group_end in merge_info_object:
             actual_start = start_row + group_start
             actual_end = start_row + group_end
@@ -985,4 +957,8 @@ class TechCardGenerator:
         if output_file.exists():
             output_file.unlink()
         doc.save(str(output_file))
+
+        if progress_callback:
+            progress_callback(100)
+
         return str(output_file)

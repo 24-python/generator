@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """
 Веб-приложение для парсинга чек-листов и генерации техкарт.
-Поддерживает одиночные .docx, несколько .docx + .zip, выгрузку ZIP-архивом.
+Поддерживает асинхронную генерацию через Celery.
 Добавлена история генераций с пагинацией, админ-панель с CRUD, автоочистка загрузок.
 Добавлена поддержка категорий помещений (room_categories), maintenance_type и surface_type.
 Добавлена таблица средств (products) с управлением через API и импортом/экспортом CSV.
 Добавлены таблицы конфигурации генератора: object_properties, object_groups, cleaning_method_order.
 """
+from dotenv import load_dotenv
+load_dotenv()
+
+from celery_app import celery
 
 import csv
 import os
@@ -21,10 +25,11 @@ from io import StringIO
 from flask import Flask, request, render_template, jsonify, send_file, Response
 
 from parser.xml_parser import parse_checklist
-from generator.docx_generator import TechCardGenerator
 from db.database import SessionLocal
 from db.models import (Object, Instruction, Category as DBCategory, RoomCategory, Product,
                        ObjectProperty, ObjectGroup, CleaningMethodOrder)
+from generator.tasks import generate_tech_card_task
+
 
 app = Flask(__name__)
 # Настройка MIME-типов для Markdown
@@ -97,71 +102,6 @@ def add_to_history(filename: str, objects_count: int, room_name: str = ""):
         'size_kb': size_kb
     })
     save_history(history)
-
-
-def process_single_file(file, mode, generator):
-    """Обрабатывает один .docx файл"""
-    try:
-        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-        unique_id = str(uuid.uuid4())[:8]
-        filename = f"{timestamp}_{unique_id}_{file.filename}"
-        filepath = os.path.join(app.config['UPLOAD_FOLDER'], filename)
-        file.save(filepath)
-
-        checklist_data = parse_checklist(filepath)
-        room_name = checklist_data.room_name or Path(filepath).stem
-        safe_name = "".join(c for c in room_name if c.isalnum() or c in (' ', '-', '_')).strip()
-        output_filename = f"{safe_name}_tech_card.docx"
-        output_path = os.path.join(app.config['TECH_CARDS_FOLDER'], output_filename)
-        generator.generate(checklist_data, output_path, mode)
-
-        add_to_history(output_filename, len(checklist_data.get_checked_items()), room_name)
-
-        return {
-            'filename': file.filename,
-            'objects': len(checklist_data.get_checked_items()),
-            'download_url': f'/download/{output_filename}'
-        }
-    except Exception as e:
-        return {'filename': file.filename, 'error': str(e)}
-
-
-def process_zip_file(file, mode, generator):
-    """Обрабатывает ZIP архив"""
-    results = []
-    timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-    unique_id = str(uuid.uuid4())[:8]
-    filename = f"{timestamp}_{unique_id}_{file.filename}"
-    filepath = os.path.join(app.config['UPLOAD_FOLDER'], filename)
-    file.save(filepath)
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        with zipfile.ZipFile(filepath, 'r') as zf:
-            zf.extractall(tmpdir)
-
-        docx_files = list(Path(tmpdir).glob("**/*.docx"))
-        for docx_path in docx_files:
-            if docx_path.name.startswith("~"):
-                continue
-            try:
-                checklist_data = parse_checklist(str(docx_path))
-                room_name = checklist_data.room_name or docx_path.stem
-                safe_name = "".join(c for c in room_name if c.isalnum() or c in (' ', '-', '_')).strip()
-                output_filename = f"{safe_name}_tech_card.docx"
-                output_path = os.path.join(app.config['TECH_CARDS_FOLDER'], output_filename)
-                generator.generate(checklist_data, output_path, mode)
-
-                add_to_history(output_filename, len(checklist_data.get_checked_items()), room_name)
-
-                results.append({
-                    'filename': docx_path.name,
-                    'objects': len(checklist_data.get_checked_items()),
-                    'download_url': f'/download/{output_filename}'
-                })
-            except Exception as e:
-                results.append({'filename': docx_path.name, 'error': str(e)})
-
-    return results
 
 
 def create_zip_archive(files_info):
@@ -243,7 +183,7 @@ def history():
 
 
 # ============================================================
-# API: ГЕНЕРАЦИЯ
+# API: ГЕНЕРАЦИЯ (АСИНХРОННАЯ)
 # ============================================================
 
 @app.route('/api/generate', methods=['POST'])
@@ -253,57 +193,104 @@ def api_generate():
 
     is_multi = request.form.get('multi') == 'true'
     mode = int(request.form.get('mode', 1))
-    generator = TechCardGenerator()
-    results = []
+    # user_id = session.get('user_id')  # пока нет авторизации
+    user_id = None
 
-    try:
-        if is_multi:
-            files = [request.files['file']]
-            i = 1
-            while f'file_{i}' in request.files:
-                files.append(request.files[f'file_{i}'])
-                i += 1
+    files_to_process = []
+    if is_multi:
+        files = [request.files['file']]
+        i = 1
+        while f'file_{i}' in request.files:
+            files.append(request.files[f'file_{i}'])
+            i += 1
+    else:
+        files = [request.files['file']]
 
-            for file in files:
-                ext = file.filename.rsplit('.', 1)[1].lower()
-                if ext == 'zip':
-                    zip_results = process_zip_file(file, mode, generator)
-                    results.extend(zip_results)
-                else:
-                    result = process_single_file(file, mode, generator)
-                    results.append(result)
+    timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+    task_ids = []
+
+    for file in files:
+        if not file.filename:
+            continue
+        ext = file.filename.rsplit('.', 1)[1].lower() if '.' in file.filename else ''
+        if ext not in ('docx', 'zip'):
+            continue
+
+        unique_id = str(uuid.uuid4())[:8]
+        save_filename = f"{timestamp}_{unique_id}_{file.filename}"
+        save_path = os.path.join(app.config['UPLOAD_FOLDER'], save_filename)
+        file.save(save_path)
+
+        if ext == 'zip':
+            with tempfile.TemporaryDirectory() as tmpdir:
+                with zipfile.ZipFile(save_path, 'r') as zf:
+                    zf.extractall(tmpdir)
+                docx_files = list(Path(tmpdir).glob("**/*.docx"))
+                for docx_path in docx_files:
+                    if docx_path.name.startswith("~"):
+                        continue
+                    task = generate_tech_card_task.delay(str(docx_path), mode, user_id)
+                    task_ids.append({
+                        'task_id': task.id,
+                        'filename': docx_path.name
+                    })
         else:
-            file = request.files['file']
-            ext = file.filename.rsplit('.', 1)[1].lower()
+            task = generate_tech_card_task.delay(save_path, mode, user_id)
+            task_ids.append({
+                'task_id': task.id,
+                'filename': file.filename
+            })
 
-            if ext == 'zip':
-                results = process_zip_file(file, mode, generator)
-            else:
-                result = process_single_file(file, mode, generator)
-                results.append(result)
+    return jsonify({
+        'success': True,
+        'tasks': task_ids,
+        'total': len(task_ids)
+    })
 
-        total_objects = sum(r.get('objects', 0) for r in results)
-        errors = [r for r in results if 'error' in r]
-        success_files = [r for r in results if 'error' not in r]
 
-        zip_url = None
-        if len(success_files) > 1:
-            zip_url = create_zip_archive(success_files)
+# ============================================================
+# API: СТАТУС ЗАДАЧ
+# ============================================================
 
-        return jsonify({
-            'success': True,
-            'total_files': len(results),
-            'total_objects': total_objects,
-            'files': results,
-            'errors': errors,
-            'zip_url': zip_url
-        })
-
+@app.route('/api/task/<task_id>')
+def api_task_status(task_id):
+    try:
+        result = celery.AsyncResult(task_id)
     except Exception as e:
-        import traceback
-        traceback.print_exc()
-        return jsonify({'success': False, 'error': str(e)}), 500
+        return jsonify({'error': str(e)}), 400
 
+    # Отладочный вывод в консоль
+    print(f"[DEBUG] Task {task_id}: state={result.state}, result={result.result}, info={result.info}")
+
+    response = {
+        'task_id': task_id,
+        'state': result.state,
+        'progress': 0,
+        'result': None,
+        'error': None
+    }
+    if result.state == 'PROGRESS':
+        meta = result.info or {}
+        response['progress'] = meta.get('percent', 0)
+    elif result.state == 'SUCCESS':
+        response['progress'] = 100
+        if isinstance(result.result, dict):
+            response['result'] = result.result
+        else:
+            response['result'] = str(result.result)
+    elif result.state == 'FAILURE':
+        response['error'] = str(result.info)
+    return jsonify(response)
+
+@app.route('/api/tasks')
+def api_tasks():
+    # Пока заглушка – можно вернуть все активные задачи из Celery
+    return jsonify({'tasks': []})
+
+
+# ============================================================
+# ОСТАЛЬНЫЕ ЭНДПОИНТЫ (история, объекты, инструкции и т.д.)
+# ============================================================
 
 @app.route('/download/<filename>')
 def download(filename):
@@ -378,6 +365,7 @@ def api_categories():
     result = [{'id': c.id, 'name': c.name, 'sort_order': c.sort_order} for c in cats]
     session.close()
     return jsonify({'categories': result})
+
 
 # ============================================================
 # API: СРЕДСТВА (PRODUCTS)
@@ -524,6 +512,7 @@ def api_export_products_csv():
         mimetype='text/csv',
         headers={'Content-Disposition': 'attachment; filename=products_export.csv'}
     )
+
 
 # ============================================================
 # API: КАТЕГОРИИ ПОМЕЩЕНИЙ (Room Categories)
@@ -805,6 +794,41 @@ def api_object_properties():
     return jsonify({'object_properties': result})
 
 
+@app.route('/api/object-properties', methods=['POST'])
+def api_create_object_property():
+    data = request.get_json()
+    object_id = data.get('object_id')
+    if not object_id:
+        return jsonify({'success': False, 'error': 'object_id обязателен'}), 400
+
+    session = SessionLocal()
+    try:
+        obj = session.get(Object, object_id)
+        if not obj:
+            return jsonify({'success': False, 'error': 'Объект не найден'}), 404
+
+        existing = session.query(ObjectProperty).filter_by(object_id=object_id).first()
+        if existing:
+            return jsonify({'success': False, 'error': 'Свойство для этого объекта уже существует'}), 400
+
+        prop = ObjectProperty(
+            object_id=object_id,
+            is_split=data.get('is_split', False),
+            is_multi_method=data.get('is_multi_method', False),
+            has_support_maintenance=data.get('has_support_maintenance', False),
+            special_product_type=data.get('special_product_type', '') or None
+        )
+        session.add(prop)
+        session.commit()
+        session.refresh(prop)
+        return jsonify({'success': True, 'id': prop.id})
+    except Exception as e:
+        session.rollback()
+        return jsonify({'success': False, 'error': str(e)}), 500
+    finally:
+        session.close()
+
+
 @app.route('/api/object-properties/<int:prop_id>', methods=['PUT'])
 def api_update_object_property(prop_id):
     data = request.get_json()
@@ -814,6 +838,19 @@ def api_update_object_property(prop_id):
         for field in ['is_split', 'is_multi_method', 'has_support_maintenance', 'special_product_type']:
             if field in data:
                 setattr(prop, field, data[field])
+        session.commit()
+        session.close()
+        return jsonify({'success': True})
+    session.close()
+    return jsonify({'success': False, 'error': 'Не найдено'}), 404
+
+
+@app.route('/api/object-properties/<int:prop_id>', methods=['DELETE'])
+def api_delete_object_property(prop_id):
+    session = SessionLocal()
+    prop = session.get(ObjectProperty, prop_id)
+    if prop:
+        session.delete(prop)
         session.commit()
         session.close()
         return jsonify({'success': True})
@@ -915,52 +952,7 @@ def api_import_object_properties_csv():
         'errors': errors
     })
 
-@app.route('/api/object-properties', methods=['POST'])
-def api_create_object_property():
-    data = request.get_json()
-    object_id = data.get('object_id')
-    if not object_id:
-        return jsonify({'success': False, 'error': 'object_id обязателен'}), 400
 
-    session = SessionLocal()
-    try:
-        obj = session.get(Object, object_id)
-        if not obj:
-            return jsonify({'success': False, 'error': 'Объект не найден'}), 404
-
-        existing = session.query(ObjectProperty).filter_by(object_id=object_id).first()
-        if existing:
-            return jsonify({'success': False, 'error': 'Свойство для этого объекта уже существует'}), 400
-
-        prop = ObjectProperty(
-            object_id=object_id,
-            is_split=data.get('is_split', False),
-            is_multi_method=data.get('is_multi_method', False),
-            has_support_maintenance=data.get('has_support_maintenance', False),
-            special_product_type=data.get('special_product_type', '') or None
-        )
-        session.add(prop)
-        session.commit()
-        session.refresh(prop)
-        return jsonify({'success': True, 'id': prop.id})
-    except Exception as e:
-        session.rollback()
-        return jsonify({'success': False, 'error': str(e)}), 500
-    finally:
-        session.close()
-
-
-@app.route('/api/object-properties/<int:prop_id>', methods=['DELETE'])
-def api_delete_object_property(prop_id):
-    session = SessionLocal()
-    prop = session.get(ObjectProperty, prop_id)
-    if prop:
-        session.delete(prop)
-        session.commit()
-        session.close()
-        return jsonify({'success': True})
-    session.close()
-    return jsonify({'success': False, 'error': 'Не найдено'}), 404
 # ============================================================
 # API: ГРУППЫ ОБЪЕКТОВ (ObjectGroup)
 # ============================================================
@@ -1312,6 +1304,7 @@ def api_export_csv():
     with tempfile.NamedTemporaryFile(delete=False, suffix='.csv') as tmp:
         tmp.write(output)
         return send_file(tmp.name, as_attachment=True, download_name='db_export.csv')
+
 
 # ============================================================
 # API: ИМПОРТ CSV (ОБЪЕКТЫ)
